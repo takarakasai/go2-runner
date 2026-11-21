@@ -608,6 +608,20 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
     let mut z_max = f64::NEG_INFINITY;
     let mut roll_abs_max = 0.0f64;
     let mut pitch_abs_max = 0.0f64;
+    // **実機と同じ量で傾きを見る**（§119 E.11b、2026-11-21 に追加）。
+    //
+    // `policy.rs` の `--tilt-abort` は `acos(-projected_gravity_b[2])` =
+    // **胴体 z 軸と鉛直の角**で、roll と pitch を**合成した 1 つの量**。
+    // 一方この sim の転倒判定（`FALL_TILT_RAD`）は `|roll|` と `|pitch|` を
+    // **別々に**見る。**同じ走行でも先に鳴る量が違う**ので、
+    // 「|pitch| が 65° を越えない」から「`--tilt-abort 65` が鳴らない」は
+    // 導けない（手順書の余裕の見積りがここで危険側に外れていた）。
+    //
+    // **`--tilt-abort` は 2026-11-21 まで sim の経路で黙って無視されていた。**
+    // 手順書は段差の命令に入れ、理由まで書いているのに、基準値を測った
+    // 経路では効いていなかった（§119 E.10）。
+    let mut tilt_abs_max = 0.0f64;
+    let tilt_abort_rad = a.tilt_abort_deg * std::f64::consts::PI / 180.0;
     // 登坂の進捗。go2_rl の sim2sim と**同じ物差し**
     // （胴体の真下にある地形の最高高さ。姿勢が 45° 以上寝ている間は数えない）。
     let mut max_terrain_under = 0.0f64;
@@ -648,14 +662,29 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
         z_max = z_max.max(base[2]);
         roll_abs_max = roll_abs_max.max(imu.rpy_rad[0].abs());
         pitch_abs_max = pitch_abs_max.max(imu.rpy_rad[1].abs());
+        // 投影重力の z 成分から傾き。sim2sim 側の
+        // `acos(-projected_gravity_b[2]) < 45°` と同式で、**実機の
+        // `--tilt-abort` と同じ量**。
+        let g = misa_policy_runner::support::quat_rotate_inverse(
+            &inp.quat_wxyz,
+            [0.0, 0.0, -1.0],
+        );
+        let tilt = (-g[2]).clamp(-1.0, 1.0).acos();
+        tilt_abs_max = tilt_abs_max.max(tilt);
+        // **傾きの中止**（実機と同じ量・同じ線）。実機は `send_limp()` するが
+        // sim には脱力の相手が無いので、記録して終える。
+        if tilt > tilt_abort_rad {
+            fell = Some(format!(
+                "t={t:.2}s で傾き中止 {:.1}°（--tilt-abort {:.0}°、\
+                 roll={:.0}° pitch={:.0}°）",
+                tilt.to_degrees(),
+                a.tilt_abort_deg,
+                imu.rpy_rad[0].to_degrees(),
+                imu.rpy_rad[1].to_degrees()
+            ));
+            break;
+        }
         if let Some(st) = a.stairs.as_ref() {
-            // 投影重力の z 成分から傾き。sim2sim 側の
-            // `acos(-projected_gravity_b[2]) < 45°` と同式。
-            let g = misa_policy_runner::support::quat_rotate_inverse(
-                &inp.quat_wxyz,
-                [0.0, 0.0, -1.0],
-            );
-            let tilt = (-g[2]).clamp(-1.0, 1.0).acos();
             let h = st.height_at(base[0], base[1]);
             max_terrain_raw = max_terrain_raw.max(h);
             if tilt < std::f64::consts::FRAC_PI_4 {
@@ -1114,9 +1143,12 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
         );
     }
     eprintln!(
-        "policy-sim: 姿勢範囲 |roll|max {:.2}° / |pitch|max {:.2}° / z [{:.3}, {:.3}] m",
+        "policy-sim: 姿勢範囲 |roll|max {:.2}° / |pitch|max {:.2}° / \
+         **tilt max {:.2}°**（中止の線 {:.0}°） / z [{:.3}, {:.3}] m",
         roll_abs_max.to_degrees(),
         pitch_abs_max.to_degrees(),
+        tilt_abs_max.to_degrees(),
+        a.tilt_abort_deg,
         z_min,
         z_max,
     );
