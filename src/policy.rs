@@ -120,7 +120,7 @@ const STALE_ABORT_MS_DEFAULT: f64 = 500.0;
 /// **警告だけで中断はしない。** 4 脚非接地は転倒中にも起きるし、行動の
 /// 選択（脱力か保持か）は運転者の判断。ここは**黙らせないことだけ**が仕事。
 /// 300 ms にしたのは、0.3 m/s で歩く 4 足が 4 脚とも浮く時間ではないから。
-const NO_CONTACT_WARN_MS_DEFAULT: f64 = 300.0;
+pub(crate) const NO_CONTACT_WARN_MS_DEFAULT: f64 = 300.0;
 
 /// 追従の見張りの窓 [s]。0 で無効。
 ///
@@ -140,11 +140,28 @@ const NO_CONTACT_WARN_MS_DEFAULT: f64 = 300.0;
 /// 誤爆しない。`--hold` は指令が動かないので窓が立たず黙る。
 ///
 /// **警告だけで中断はしない**（接地の見張りと同じ理由。行動の選択は運転者）。
-const TRACK_WIN_S_DEFAULT: f64 = 1.0;
+pub(crate) const TRACK_WIN_S_DEFAULT: f64 = 1.0;
 /// 窓を判定に数える最小の**指令の**可動域 [rad]。
-const TRACK_DES_MIN_RAD: f64 = 0.10;
+pub(crate) const TRACK_DES_MIN_RAD: f64 = 0.10;
 /// 「どの関節も動いていない」と見る**実測の**可動域の上限 [rad]。
-const TRACK_MEAS_MAX_RAD: f64 = 0.02;
+pub(crate) const TRACK_MEAS_MAX_RAD: f64 = 0.02;
+
+/// sim 専用の**故障の注入**（§119 E.15）。実機の経路（`policy.rs` の制御）には
+/// 一切入らない —— `policy_sim.rs` だけが読む。
+///
+/// **なぜ要るか**: 接地と追従の見張りを sim に移しても、**鳴らない見張りは
+/// 入れたことにならない**（§119 E.5 の「偶然通る検査」の裏）。歩いている機体で
+/// 故障を起こして鳴らせる口が無いと、誤爆 0 は「見張りが死んでいる」と
+/// 区別できない。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum SimFault {
+    /// 足裏力センサの死 —— 接地マスクを全 false にする（§119 E.4 の実物）。
+    /// 見張りと**脚オドメトリの両方**に効かせる（実物でもそうなる）。
+    Contacts,
+    /// 機体が `lowcmd` を捨てる —— プラントへ送る目標をその時刻の姿勢に
+    /// 凍結する（§119 E.5 の実物）。見張りは方策の生きた目標を見続ける。
+    LowCmd,
+}
 
 #[derive(Clone)]
 pub(crate) struct Args {
@@ -186,6 +203,8 @@ pub(crate) struct Args {
     pub no_contact_warn_ms: f64,
     /// 追従の見張りの窓 [s]（0 で無効）。§119 E.5。
     pub track_win_s: f64,
+    /// sim 専用の故障の注入（種, 秒）。`None` で無効。**実機の経路は読まない。**
+    pub sim_fault: Option<(SimFault, f64)>,
     /// 2 本目の方策（同じ契約）。用途で切り替えるために持つ。
     ///
     /// **なぜ 2 本持つか**: 段差用（P）と平地省エネ用（E）は**原理的に
@@ -354,6 +373,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         stale_abort_ms: STALE_ABORT_MS_DEFAULT,
         no_contact_warn_ms: NO_CONTACT_WARN_MS_DEFAULT,
         track_win_s: TRACK_WIN_S_DEFAULT,
+        sim_fault: None,
         effort_limit: None,
         stairs: None,
         joint_damping: None,
@@ -459,6 +479,28 @@ fn parse(args: &[String]) -> Result<Args, String> {
                     return Err("--track-win-s は 0 以上（0 で無効）".into());
                 }
                 out.track_win_s = v;
+            }
+            "--sim-fault" => {
+                let v = it.next().ok_or("--sim-fault に値がありません（例 contacts@5）")?;
+                let (kind, at) = v
+                    .split_once('@')
+                    .ok_or("--sim-fault は `種@秒`（例 contacts@5、lowcmd@5）")?;
+                let at: f64 = at
+                    .parse()
+                    .map_err(|_| format!("--sim-fault の秒が読めません: {at}"))?;
+                if at < 0.0 {
+                    return Err("--sim-fault の秒は 0 以上".into());
+                }
+                let kind = match kind {
+                    "contacts" => SimFault::Contacts,
+                    "lowcmd" => SimFault::LowCmd,
+                    other => {
+                        return Err(format!(
+                            "--sim-fault の種は contacts か lowcmd（{other} は知らない）"
+                        ))
+                    }
+                };
+                out.sim_fault = Some((kind, at));
             }
             "--effort-limit" => out.effort_limit = Some(val(&mut it, "--effort-limit")?),
             "--stairs" => {
@@ -1103,6 +1145,11 @@ fn obs_input_from(s: &unitree_go2::LowState) -> ObsInput {
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let a = parse(args)?;
+    // **故障の注入は sim 専用**（§119 E.15）。実機で黙って無視されると
+    // 「注入したつもりで健全な走行を見ている」になるので、ここで落とす。
+    if a.sim_fault.is_some() && !a.sim {
+        return Err("--sim-fault は --sim 専用です（実機の経路には入りません）".into());
+    }
     if a.sim {
         #[cfg(feature = "sim")]
         return crate::policy_sim::run(&a);
@@ -1991,6 +2038,39 @@ mod heading_servo_tests {
 
     /// 見張りの 3 つの摘み（§119 E.1 / E.4 / E.5）。既定は有効で、
     /// **0 で旧い挙動に戻せる**こと（= 逃げ道があること）を固定する。
+    #[test]
+    fn sim_fault_is_off_by_default_and_only_accepted_with_sim() {
+        let ok = |args: &[&str]| -> Args {
+            let v: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            parse(&v).expect("parse")
+        };
+        assert_eq!(ok(&["--model", "p.onnx"]).sim_fault, None);
+        assert_eq!(
+            ok(&["--model", "p.onnx", "--sim-fault", "contacts@5"]).sim_fault,
+            Some((SimFault::Contacts, 5.0))
+        );
+        assert_eq!(
+            ok(&["--model", "p.onnx", "--sim-fault", "lowcmd@0.5"]).sim_fault,
+            Some((SimFault::LowCmd, 0.5))
+        );
+        // **形の誤りは落とす**（黙って無効にしない）。
+        for bad in ["contacts", "contacts@", "freeze@5", "contacts@-1", "@5"] {
+            let v: Vec<String> = ["--model", "p.onnx", "--sim-fault", bad]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            assert!(parse(&v).is_err(), "{bad} は落ちるべき");
+        }
+        // **実機の経路では受け付けない**（§119 E.15）。黙って無視されると
+        // 「注入したつもりで健全な走行を見ている」になる。
+        let v: Vec<String> = ["policy", "--model", "p.onnx", "--sim-fault", "contacts@5"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let e = run(&v[1..]).expect_err("--sim のない --sim-fault は落ちる");
+        assert!(e.contains("--sim 専用"), "{e}");
+    }
+
     #[test]
     fn the_three_watchdog_knobs_default_on_and_zero_disables() {
         let ok = |args: &[&str]| -> Args {
