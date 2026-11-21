@@ -161,6 +161,11 @@ pub(crate) enum SimFault {
     /// 機体が `lowcmd` を捨てる —— プラントへ送る目標をその時刻の姿勢に
     /// 凍結する（§119 E.5 の実物）。見張りは方策の生きた目標を見続ける。
     LowCmd,
+    /// **状態の echo が凍る** —— 方策と見張りに渡す関節の実測を、その時刻の
+    /// 値に凍結する。`go2-fake-robot --freeze` と同じ見え方（§119 E.5 は
+    /// あれで見張りを鳴らした。あれには物理が無いので、実測が凍っても
+    /// 方策は動き続ける）。物理はそのまま回る。
+    Echo,
 }
 
 #[derive(Clone)]
@@ -494,9 +499,10 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 let kind = match kind {
                     "contacts" => SimFault::Contacts,
                     "lowcmd" => SimFault::LowCmd,
+                    "echo" => SimFault::Echo,
                     other => {
                         return Err(format!(
-                            "--sim-fault の種は contacts か lowcmd（{other} は知らない）"
+                            "--sim-fault の種は contacts / lowcmd / echo（{other} は知らない）"
                         ))
                     }
                 };
@@ -2054,6 +2060,10 @@ mod heading_servo_tests {
             Some((SimFault::LowCmd, 0.5))
         );
         // **形の誤りは落とす**（黙って無効にしない）。
+        assert_eq!(
+            ok(&["--model", "p.onnx", "--sim-fault", "echo@1"]).sim_fault,
+            Some((SimFault::Echo, 1.0))
+        );
         for bad in ["contacts", "contacts@", "freeze@5", "contacts@-1", "@5"] {
             let v: Vec<String> = ["--model", "p.onnx", "--sim-fault", bad]
                 .iter()

@@ -563,6 +563,8 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
     let mut fk_checked = false;
     // 脚オドメトリの診断（FK 照合・恒等式の突き合わせ）。既定は静か。
     let trace_odom = std::env::var_os("GO2_TRACE_ODOM").is_some();
+    // 追従の窓を毎窓印字する（§119 E.15 の枝 D）。既定は静か。
+    let trace_track = std::env::var("GO2_TRACE_TRACK").ok().as_deref() == Some("1");
     let mut stance_dbg = [true; 4];
     let (mut slip_sum, mut slip_x_sum, mut slip_n) = (0.0f64, 0.0f64, 0u64);
     if a.odom_calibrated {
@@ -664,6 +666,7 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
     let mut ct_counts = [0u64; 3];
     // 故障の注入（sim 専用）。`lowcmd` はこの箱に指令を凍結する。
     let mut frozen_cmd: Option<([f64; 12], [f64; 12], [f64; 12], [f64; 12])> = None;
+    let mut frozen_echo: Option<([f64; 12], [f64; 12])> = None;
     if let Some((kind, at)) = a.sim_fault {
         eprintln!(
             "policy-sim: **故障を注入します** {:?} @ {at:.2} s —— \
@@ -693,6 +696,23 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
             let st = &obs.axes()[i];
             inp.joint_q_go2[MISA_TO_GO2[i]] = st.position_rad;
             inp.joint_dq_go2[MISA_TO_GO2[i]] = st.velocity_rad_s;
+        }
+        // 故障の注入 `echo`: **状態の echo を凍結する**（§119 E.15 の枝 D）。
+        // `go2-fake-robot --freeze` と同じ見え方 —— 線は生きていて
+        // LowState も来るのに、関節の実測が変わらない。物理はそのまま回る
+        // ので、方策は「動いていない機体」を見続けて指令を出し続ける。
+        if let Some((SimFault::Echo, at)) = a.sim_fault {
+            if t >= at {
+                let fz = frozen_echo.get_or_insert_with(|| {
+                    eprintln!(
+                        "policy-sim: 注入: t={t:.2}s から**関節の実測を凍結**します\
+                         （状態の echo が凍った状態。物理はそのまま回る）"
+                    );
+                    (inp.joint_q_go2, inp.joint_dq_go2)
+                });
+                inp.joint_q_go2 = fz.0;
+                inp.joint_dq_go2 = fz.1;
+            }
         }
         let mut q_isaac_meas = [0.0f64; 12];
         for g in 0..12 {
@@ -1076,6 +1096,16 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
             if t >= tr_next {
                 let rd = (0..12).map(|i| tr_dhi[i] - tr_dlo[i]).fold(0.0f64, f64::max);
                 let rm = (0..12).map(|i| tr_hi[i] - tr_lo[i]).fold(0.0f64, f64::max);
+                // 枝 D の行動（§119 E.15）: **見張りが読む値そのものを毎窓印字する**。
+                // `GO2_TRACE_TRACK=1` のときだけ。既定は静か。
+                if trace_track {
+                    eprintln!(
+                        "policy-sim: [追従 窓] t={t:.2}s 指令の可動域 {rd:.3} rad / \
+                         実測の可動域 {rm:.3} rad / 比 {:.3}（判定に数えるのは指令 > {TRACK_DES_MIN_RAD:.2}、\
+                         鳴るのは実測 < {TRACK_MEAS_MAX_RAD:.2}）",
+                        if rd > 0.0 { rm / rd } else { f64::NAN }
+                    );
+                }
                 if rd > TRACK_DES_MIN_RAD {
                     tr_wins += 1;
                     tr_ratio_min = tr_ratio_min.min(rm / rd);
