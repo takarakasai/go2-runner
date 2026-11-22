@@ -31,6 +31,8 @@ use misa_runner::viz;
 
 use crate::estimator::LegOdometry;
 use crate::go2_plant::{go2_axes, MISA_TO_GO2};
+use crate::watchers::{ContactWatch, TrackWatch};
+
 use crate::policy::{
     check_contract_flags, cmd_clamp, rate_limit_cmd, spawn_keyboard, world_to_body,
     yaw_from_quat_wxyz, Args, Ctl, Dither, HeadingServo, SimFault, TRACK_DES_MIN_RAD,
@@ -639,20 +641,12 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
     //   実時間を待たない（約 10 倍速で回る）ので、実時間で切ると窓が
     //   1/10 の長さになって**同じ名前の別物**になる。
     // - 鳴っても**中断しない**（実機と同じ。行動の選択は運転者）。
-    let mut nc_ticks: u64 = 0;
-    let mut nc_run: u64 = 0;
-    let mut nc_run_max: u64 = 0;
-    let mut nc_episodes: u64 = 0;
-    let mut nc_warned = false;
-    let mut tr_lo = [f64::INFINITY; 12];
-    let mut tr_hi = [f64::NEG_INFINITY; 12];
-    let mut tr_dlo = [f64::INFINITY; 12];
-    let mut tr_dhi = [f64::NEG_INFINITY; 12];
+    // 状態機械は `watchers.rs` に 1 本だけある（§119 E.19）。ここで違うのは
+    // **入力**（プラントの接地フラグ = 接触力の大きさ > 5 N。実機は生の
+    // 足裏力 > 20 N）と、**窓の時計**（sim 時刻 `t`。実機は実時間）。
+    let mut ncw = ContactWatch::new(a.no_contact_warn_ms, CONTROL_DT);
+    let mut trw = TrackWatch::new(TRACK_DES_MIN_RAD, TRACK_MEAS_MAX_RAD);
     let mut tr_next = a.track_win_s.max(1e-3);
-    let mut tr_wins: u64 = 0;
-    let mut tr_dead: u64 = 0;
-    let mut tr_ratio_min = f64::INFINITY;
-    let mut tr_warned = false;
     // 接地フラグの内訳（枝 F が要求する。`Some(true)` / `Some(false)` / `None`）。
     let mut ct_counts = [0u64; 3];
     // 故障の注入（sim 専用）。`lowcmd` はこの箱に指令を凍結する。
@@ -800,26 +794,15 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
         }
         {
             let none_down = contacts_now.iter().all(|c| *c != Some(true));
-            if none_down {
-                nc_ticks += 1;
-                nc_run += 1;
-                nc_run_max = nc_run_max.max(nc_run);
-                let ms = nc_run as f64 * CONTROL_DT * 1e3;
-                if a.no_contact_warn_ms > 0.0 && !nc_warned && ms >= a.no_contact_warn_ms {
-                    nc_warned = true;
-                    nc_episodes += 1;
-                    eprintln!(
-                        "policy-sim: **4 脚とも非接地が {ms:.0} ms 続いています**（t={t:.2}s、\
-                         接地フラグ {contacts_now:?}）"
-                    );
-                    eprintln!(
-                        "policy-sim:   **脚オドメトリは恒等的に 0 を出し、観測の胴体速度が\
-                         ずっと 0 になる**（§119 E.4）。中断はしない"
-                    );
-                }
-            } else {
-                nc_run = 0;
-                nc_warned = false;
+            if let Some(ms) = ncw.tick(none_down) {
+                eprintln!(
+                    "policy-sim: **4 脚とも非接地が {ms:.0} ms 続いています**（t={t:.2}s、\
+                     接地フラグ {contacts_now:?}）"
+                );
+                eprintln!(
+                    "policy-sim:   **脚オドメトリは恒等的に 0 を出し、観測の胴体速度が\
+                     ずっと 0 になる**（§119 E.4）。中断はしない"
+                );
             }
         }
         // **解析 FK をプラントの実物と突き合わせる（1 度だけ）。**
@@ -1077,16 +1060,10 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
         // ── 追従の見張り（§119 E.5、E.15 で sim へ移した）: **誤差ではなく
         // 可動域の比**。窓は **sim 時刻**で切る（実機は実時間）。
         if a.track_win_s > 0.0 {
-            for i in 0..12 {
-                let m = q_isaac_meas[i];
-                tr_lo[i] = tr_lo[i].min(m);
-                tr_hi[i] = tr_hi[i].max(m);
-                tr_dlo[i] = tr_dlo[i].min(held.q_des_isaac[i]);
-                tr_dhi[i] = tr_dhi[i].max(held.q_des_isaac[i]);
-            }
+            trw.sample(&q_isaac_meas, &held.q_des_isaac);
             if t >= tr_next {
-                let rd = (0..12).map(|i| tr_dhi[i] - tr_dlo[i]).fold(0.0f64, f64::max);
-                let rm = (0..12).map(|i| tr_hi[i] - tr_lo[i]).fold(0.0f64, f64::max);
+                let w = trw.close();
+                let (rd, rm) = (w.rd, w.rm);
                 // 枝 D の行動（§119 E.15）: **見張りが読む値そのものを毎窓印字する**。
                 // `GO2_TRACE_TRACK=1` のときだけ。既定は静か。
                 if trace_track {
@@ -1097,26 +1074,14 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
                         if rd > 0.0 { rm / rd } else { f64::NAN }
                     );
                 }
-                if rd > TRACK_DES_MIN_RAD {
-                    tr_wins += 1;
-                    tr_ratio_min = tr_ratio_min.min(rm / rd);
-                    if rm < TRACK_MEAS_MAX_RAD {
-                        tr_dead += 1;
-                        if !tr_warned {
-                            tr_warned = true;
-                            eprintln!(
-                                "policy-sim: **指令が機体に届いていません** — t={t:.2}s までの \
-                                 {:.1} s の窓で指令の可動域 {rd:.3} rad に対して実測の可動域が \
-                                 {rm:.3} rad（12 関節すべて）",
-                                a.track_win_s
-                            );
-                        }
-                    }
+                if w.first_warning {
+                    eprintln!(
+                        "policy-sim: **指令が機体に届いていません** — t={t:.2}s までの \
+                         {:.1} s の窓で指令の可動域 {rd:.3} rad に対して実測の可動域が \
+                         {rm:.3} rad（12 関節すべて）",
+                        a.track_win_s
+                    );
                 }
-                tr_lo = [f64::INFINITY; 12];
-                tr_hi = [f64::NEG_INFINITY; 12];
-                tr_dlo = [f64::INFINITY; 12];
-                tr_dhi = [f64::NEG_INFINITY; 12];
                 tr_next += a.track_win_s;
             }
         }
@@ -1362,26 +1327,26 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
     // 「異常が無い」と同じ見え方になるので、無いことに気づけない
     // （§119 E.6 の 6 型め: 走らせたものが作ったものではなかった）。
     eprintln!(
-        "policy-sim: 接地の見張り（§119 E.4）: 4 脚とも非接地 {nc_ticks}/{k} 周期（{:.1} %）、\
-         最長 {:.0} ms、警告 {nc_episodes} 回（線 {:.0} ms）。\
+        "policy-sim: 接地の見張り（§119 E.4）: 4 脚とも非接地 {}/{k} 周期（{:.1} %）、\
+         最長 {:.0} ms、警告 {} 回（線 {:.0} ms）。\
          内訳 接地 {} / 非接地 {} / センサ無し {}。\
          **sim のしきい値は 5 N で実機は 20 N（移植できていない）**",
-        100.0 * nc_ticks as f64 / (k as f64).max(1.0),
-        nc_run_max as f64 * CONTROL_DT * 1e3,
+        ncw.ticks,
+        100.0 * ncw.ticks as f64 / (k as f64).max(1.0),
+        ncw.run_max_ms(),
+        ncw.episodes,
         a.no_contact_warn_ms,
         ct_counts[0],
         ct_counts[1],
         ct_counts[2],
     );
     eprintln!(
-        "policy-sim: 追従の見張り（§119 E.5）: 指令が動いた窓 {tr_wins}（sim 時刻で {:.1} s ごと）、\
-         そのうち実測が動かなかった窓 {tr_dead}、可動域比の最小 {}",
+        "policy-sim: 追従の見張り（§119 E.5）: 指令が動いた窓 {}（sim 時刻で {:.1} s ごと）、\
+         そのうち実測が動かなかった窓 {}、可動域比の最小 {}",
+        trw.wins,
         a.track_win_s,
-        if tr_wins > 0 {
-            format!("{tr_ratio_min:.2}")
-        } else {
-            "—（指令が動く窓が無かった。--hold なら正常）".to_string()
-        }
+        trw.dead,
+        trw.ratio_min_str("—（指令が動く窓が無かった。--hold なら正常）")
     );
     if let Some(r) = susp.as_ref() {
         r.print("policy-sim");

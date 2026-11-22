@@ -38,6 +38,7 @@
 //! 傾き 35° で即脱力（立て直しより転倒完了のほうが安全）。
 
 use crate::stairs::StairsSpec;
+use crate::watchers::{ContactWatch, TrackWatch};
 use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1367,23 +1368,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut stale_warned = false;
     let mut stale_episodes: u64 = 0;
     // 接地の見張り（§119 E.4）。**警告と記録だけ**で中断はしない。
-    let mut nc_ticks: u64 = 0; // 4 脚とも非接地だった 2 ms 周期
-    let mut nc_run: u64 = 0; // いま何周期続いているか
-    let mut nc_run_max: u64 = 0;
-    let mut nc_episodes: u64 = 0;
-    let mut nc_warned = false;
+    // 状態機械は `watchers.rs` に 1 本だけある（§119 E.19）—— ここで見るのは
+    // **生の足裏力**で、しきい値 20 N は実機固有（sim は 5 N）。
+    let mut ncw = ContactWatch::new(a.no_contact_warn_ms, CONTROL_DT);
     // 追従の見張り（§119 E.5）。窓ごとに**可動域**を取り、指令が動いている
     // のに実測が動かない窓を数える。`q_des` は Go2 順の `q_go2`、実測は
-    // `inp.joint_q_go2`。
-    let mut tr_lo = [f64::INFINITY; 12];
-    let mut tr_hi = [f64::NEG_INFINITY; 12];
-    let mut tr_dlo = [f64::INFINITY; 12];
-    let mut tr_dhi = [f64::NEG_INFINITY; 12];
+    // `inp.joint_q_go2`。**窓の時計は実時間**（sim は sim 時刻で切る）。
+    let mut trw = TrackWatch::new(TRACK_DES_MIN_RAD, TRACK_MEAS_MAX_RAD);
     let mut tr_deadline = Instant::now() + Duration::from_secs_f64(a.track_win_s.max(1e-3));
-    let mut tr_wins: u64 = 0; // 指令が動いていた窓の数（= 判定できた窓）
-    let mut tr_dead: u64 = 0; // そのうち実測が動かなかった窓
-    let mut tr_ratio_min = f64::INFINITY;
-    let mut tr_warned = false;
     if a.hold {
         eprintln!("policy: --hold — 方策は走らせず既定姿勢を保持して観測だけ表示します\r");
     } else {
@@ -1534,28 +1526,15 @@ let mut dither = Dither::new(a.odom_dither_seed);
         if let Some(st) = plant.last_state() {
             let none_down = (0..4)
                 .all(|leg| (st.foot_force[MISA_LEG_TO_GO2_FOOT[leg]] as f64) <= CONTACT_THRESHOLD);
-            if none_down {
-                nc_ticks += 1;
-                nc_run += 1;
-                if nc_run > nc_run_max {
-                    nc_run_max = nc_run;
-                }
-                let ms = nc_run as f64 * CONTROL_DT * 1e3;
-                if a.no_contact_warn_ms > 0.0 && !nc_warned && ms >= a.no_contact_warn_ms {
-                    nc_warned = true;
-                    nc_episodes += 1;
-                    eprintln!(
-                        "policy: **4 脚とも非接地が {ms:.0} ms 続いています**（足裏力 {:?}、しきい値 {CONTACT_THRESHOLD:.0}）\r",
-                        st.foot_force
-                    );
-                    eprintln!(
-                        "policy:   **脚オドメトリは恒等的に 0 を出し、観測の胴体速度が\
-                         ずっと 0 になる**（§119 E.4）。中断はしない\r"
-                    );
-                }
-            } else {
-                nc_run = 0;
-                nc_warned = false;
+            if let Some(ms) = ncw.tick(none_down) {
+                eprintln!(
+                    "policy: **4 脚とも非接地が {ms:.0} ms 続いています**（足裏力 {:?}、しきい値 {CONTACT_THRESHOLD:.0}）\r",
+                    st.foot_force
+                );
+                eprintln!(
+                    "policy:   **脚オドメトリは恒等的に 0 を出し、観測の胴体速度が\
+                     ずっと 0 になる**（§119 E.4）。中断はしない\r"
+                );
             }
         }
         odom.update(
@@ -1676,42 +1655,22 @@ let mut dither = Dither::new(a.odom_dither_seed);
 
         // ── 追従の見張り（§119 E.5）: **誤差ではなく可動域の比** ──
         if a.track_win_s > 0.0 {
-            for g in 0..12 {
-                let m = inp.joint_q_go2[g];
-                tr_lo[g] = tr_lo[g].min(m);
-                tr_hi[g] = tr_hi[g].max(m);
-                tr_dlo[g] = tr_dlo[g].min(q_go2[g]);
-                tr_dhi[g] = tr_dhi[g].max(q_go2[g]);
-            }
+            trw.sample(&inp.joint_q_go2, &q_go2);
             if Instant::now() >= tr_deadline {
-                let rd = (0..12)
-                    .map(|g| tr_dhi[g] - tr_dlo[g])
-                    .fold(0.0f64, f64::max);
-                let rm = (0..12).map(|g| tr_hi[g] - tr_lo[g]).fold(0.0f64, f64::max);
-                if rd > TRACK_DES_MIN_RAD {
-                    tr_wins += 1;
-                    tr_ratio_min = tr_ratio_min.min(rm / rd);
-                    if rm < TRACK_MEAS_MAX_RAD {
-                        tr_dead += 1;
-                        if !tr_warned {
-                            tr_warned = true;
-                            eprintln!(
-                                "policy: **指令が機体に届いていません** — {:.1} s の窓で指令の可動域 {rd:.3} rad に対して実測の可動域が {rm:.3} rad（12 関節すべて）\r",
-                                a.track_win_s
-                            );
-                            eprintln!(
-                                "policy:   線は生きている（LowState は届いている）のに脚が動かない = **機体が lowcmd を捨てている**。\r"
-                            );
-                            eprintln!(
-                                "policy:   順に確かめる: (1) sport_mode の解除（手順 1） (2) モータが servo mode か（motor_state[*].mode） (3) lowcmd の CRC\r"
-                            );
-                        }
-                    }
+                let w = trw.close();
+                if w.first_warning {
+                    let (rd, rm) = (w.rd, w.rm);
+                    eprintln!(
+                        "policy: **指令が機体に届いていません** — {:.1} s の窓で指令の可動域 {rd:.3} rad に対して実測の可動域が {rm:.3} rad（12 関節すべて）\r",
+                        a.track_win_s
+                    );
+                    eprintln!(
+                        "policy:   線は生きている（LowState は届いている）のに脚が動かない = **機体が lowcmd を捨てている**。\r"
+                    );
+                    eprintln!(
+                        "policy:   順に確かめる: (1) sport_mode の解除（手順 1） (2) モータが servo mode か（motor_state[*].mode） (3) lowcmd の CRC\r"
+                    );
                 }
-                tr_lo = [f64::INFINITY; 12];
-                tr_hi = [f64::NEG_INFINITY; 12];
-                tr_dlo = [f64::INFINITY; 12];
-                tr_dhi = [f64::NEG_INFINITY; 12];
                 tr_deadline += Duration::from_secs_f64(a.track_win_s);
             }
         }
@@ -1794,23 +1753,23 @@ let mut dither = Dither::new(a.odom_dither_seed);
         // 最大 0.0 ms と出た。線は明らかに劣化している）。
         // **線の健康は `LowState 新着 M/N` と Hz で読む。**
         eprintln!(
-            "policy: 接地（§119 E.4）: 4 脚とも非接地 {nc_ticks}/{poll_total} 周期\
-             （{:.1} %）、最長 {:.0} ms、警告 {nc_episodes} 回。\
+            "policy: 接地（§119 E.4）: 4 脚とも非接地 {}/{poll_total} 周期\
+             （{:.1} %）、最長 {:.0} ms、警告 {} 回。\
              **非接地が長いなら足裏力センサを疑う**（脚オドメトリが恒等的に 0 になる）",
-            100.0 * nc_ticks as f64 / (poll_total as f64).max(1.0),
-            nc_run_max as f64 * CONTROL_DT * 1e3
+            ncw.ticks,
+            100.0 * ncw.ticks as f64 / (poll_total as f64).max(1.0),
+            ncw.run_max_ms(),
+            ncw.episodes
         );
         // **追従の見張りも必ず印字する**（§119 E.5）。「届いている」も記録に残す。
         eprintln!(
-            "policy: 追従（§119 E.5）: 指令が動いた窓 {tr_wins}（{:.1} s ごと）、\
-             そのうち実測が動かなかった窓 {tr_dead}、可動域比の最小 {}。\
+            "policy: 追従（§119 E.5）: 指令が動いた窓 {}（{:.1} s ごと）、\
+             そのうち実測が動かなかった窓 {}、可動域比の最小 {}。\
              **比が 0 に近いなら機体が lowcmd を捨てている**（sport_mode / モータの mode / CRC）",
+            trw.wins,
             a.track_win_s,
-            if tr_wins > 0 {
-                format!("{tr_ratio_min:.2}")
-            } else {
-                "—（指令が動く窓が無かった。--hold なら正常）".to_string()
-            }
+            trw.dead,
+            trw.ratio_min_str("—（指令が動く窓が無かった。--hold なら正常）")
         );
     }
 

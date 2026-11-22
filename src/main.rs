@@ -26,6 +26,7 @@ mod policy;
 mod policy_sim;
 mod stairs;
 mod suspend;
+mod watchers;
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
