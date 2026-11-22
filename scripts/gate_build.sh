@@ -17,10 +17,19 @@
 set -u
 MODE="${1:-}"; MODEL="${2:-}"
 R="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="${GO2_RUN_BIN:-$R/target/release/go2-run}"
 MISA="$R/models/unitree_go2/go2.misa"
 [ -z "$MODE" ] && { echo "使い方: $0 dds|sim <ONNX>" >&2; exit 2; }
-[ -x "$BIN" ] || { echo "門 7: 実行ファイルがありません: $BIN" >&2; exit 2; }
+# **実行ファイルは mode ごとに決める**（§119 E.20）。sim と実機構成が 1 つの
+# パスを取り合っていたので、**門が相手の版を当ててしまう**ことがあった。
+# `scripts/build.sh` が建てる先と同じ対応にしてある。
+case "$MODE" in
+  sim) DEF="$R/target/release/go2-run" ;;
+  dds) DEF="$R/target-nodefault/release/go2-run" ;;
+  *) echo "門 7: mode は dds か sim" >&2; exit 2 ;;
+esac
+BIN="${GO2_RUN_BIN:-$DEF}"
+[ -x "$BIN" ] || { echo "門 7: 実行ファイルがありません: $BIN
+       建てる: $R/scripts/build.sh $MODE --gate <ONNX>" >&2; exit 2; }
 [ -f "$MODEL" ] || { echo "門 7: ONNX がありません（**本物を渡すこと**）: $MODEL" >&2; exit 2; }
 
 if [ -z "${MUJOCO_DYNAMIC_LINK_DIR:-}" ]; then
@@ -29,11 +38,21 @@ if [ -z "${MUJOCO_DYNAMIC_LINK_DIR:-}" ]; then
   done
 fi
 export MUJOCO_DYNAMIC_LINK_DIR="${MUJOCO_DYNAMIC_LINK_DIR:-}"
-DDS="$(ls -d "$R"/target/release/build/cyclonedds-sys-*/out 2>/dev/null | tail -1)"
+# **実行ファイルと同じ target** から拾う（`target` と `target-nodefault` の 2 つある）
+DDS="$(ls -d "$(dirname "$BIN")"/build/cyclonedds-sys-*/out 2>/dev/null | tail -1)"
 export LD_LIBRARY_PATH="${MUJOCO_DYNAMIC_LINK_DIR}${DDS:+:$DDS}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 fail() { echo "門 7: **駄目** — $1" >&2; exit 1; }
 echo "門 7: $BIN （$(date -r "$BIN" '+%Y-%m-%d %H:%M')）を $MODE で当てます"
+
+# (0) **走らせる物が、作った物か**（§119 E.6 の根）。
+# 旧い門は「旗を知っているか」と「能力があるか」を聞いていたが、
+# **「いま の src から建てたか」を聞いていなかった** —— 12 日前の実行ファイルは
+# 旗も能力も持っている。source より古ければ落とす。
+NEWER="$(find "$R/src" "$R/Cargo.toml" -newer "$BIN" 2>/dev/null | head -3)"
+[ -n "$NEWER" ] && fail "実行ファイルが source より古い（建て直す: $R/scripts/build.sh $MODE）:
+$(echo "$NEWER" | sed 's|^|       |')"
+echo "  (0) 作った物か: src と Cargo.toml より新しい"
 
 # (1) 版の新しさ —— 旗を知っているか。**これだけでは足りない**（上の注記）
 "$BIN" policy --track-win-s 1 --model /nonexistent.onnx 2>&1 \

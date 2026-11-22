@@ -87,13 +87,17 @@ sport_mode」なのか「こちらのコード」なのかをその場で切り�
 こちら側だけ: topic 名・QoS・12 関節の並び・IMU の符号・診断の出方。
 
 ```bash
-cargo build --release --no-default-features        # 2 本とも出る
-export LD_LIBRARY_PATH=$(dirname $(find target/release -name libddsc.so.0 | head -1))
+# **`cargo build --release --no-default-features` を直に叩かないこと。**
+# 既定の target に建つと、評価系が使う sim つきの実行ファイルを**黙って上書き
+# する**（§119 E.20）。実機構成は `target-nodefault/` に建てる。
+./scripts/build.sh dds                             # 2 本とも出る
+B=target-nodefault/release
+export LD_LIBRARY_PATH=$(dirname $(find $B -name libddsc.so.0 | head -1))
 
 # 端末 A（ロボットの役）        # 端末 B（いつもの go2-run）
-./target/release/go2-fake-robot --iface lo
-GO2_IFACE=lo ./target/release/go2-run --robot robots/go2.toml bridge
-GO2_IFACE=lo ./target/release/go2-run policy --model $M --hold --no-release
+./$B/go2-fake-robot --iface lo
+GO2_IFACE=lo ./$B/go2-run --robot robots/go2.toml bridge
+GO2_IFACE=lo ./$B/go2-run policy --model $M --hold --no-release
 ```
 
 > **`--iface lo` を明示する。** 既定の経路（このホストでは wifi）だと
@@ -220,9 +224,17 @@ GO2_IFACE=lo ./target/release/go2-run policy --model $M --hold --no-release
 
 ```bash
 git clone git@github.com:takarakasai/go2-runner.git && cd go2-runner
-cargo build --release                 # 実機のみ（MuJoCo 不要）
-./scripts/build_sim.sh                # MuJoCo 閉ループつき（--features sim）
+./scripts/build.sh dds                # 実機のみ（MuJoCo 不要）→ target-nodefault/
+./scripts/build.sh sim                # MuJoCo 閉ループつき（--features sim）→ target/
 ```
+
+**建てる口は `scripts/build.sh` 1 つにしてある**（§119 E.20）。feature の違う
+2 つのビルドが `target/release/go2-run` を取り合うと、**見張りを丸ごと欠いた
+実行ファイルが「現行」として走る**（§119 E.6 で 12 日前の版が走り、症状は
+「出力の行が消える」だけだった）。規約は `.gitignore` にだけ書いてあって
+**文書にも script にも 1 度も出てこなかった** —— 2026-11-22 に 2 度踏んだので
+口を 1 つにした。`--gate <ONNX>` を付けると建てた直後に門 7 まで当てる。
+`scripts/build_sim.sh` は MuJoCo の置き場を探す中身で、`build.sh sim` が委譲する。
 
 依存はすべて git（misa-runner / misa-policy-runner / articara /
 unitree-sdk-rs）なので、隣にチェックアウトを置く必要は無い。
