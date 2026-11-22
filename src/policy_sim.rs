@@ -32,9 +32,9 @@ use misa_runner::viz;
 use crate::estimator::LegOdometry;
 use crate::go2_plant::{go2_axes, MISA_TO_GO2};
 use crate::policy::{
-    cmd_clamp, rate_limit_cmd, spawn_keyboard, world_to_body, yaw_from_quat_wxyz, Args, Ctl,
-    Dither,
-    HeadingServo, SimFault, TRACK_DES_MIN_RAD, TRACK_MEAS_MAX_RAD,
+    check_contract_flags, cmd_clamp, rate_limit_cmd, spawn_keyboard, world_to_body,
+    yaw_from_quat_wxyz, Args, Ctl, Dither, HeadingServo, SimFault, TRACK_DES_MIN_RAD,
+    TRACK_MEAS_MAX_RAD,
 };
 
 const CONTROL_DT: f64 = 0.002;
@@ -333,16 +333,7 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
                 .into(),
         );
     }
-    if a.odom_calibrated && !ctl.wants_velocity() {
-        return Err(
-            "--odom-calibrated は脚オドメトリを入力に使う契約専用です\
-             （76 入力 Pure、または --gru-host-velocity の GRU）"
-                .into(),
-        );
-    }
-    if a.estimator.is_some() && !matches!(ctl, Ctl::Gru(_)) {
-        return Err("--estimator は GRU 契約（2 入力グラフ）専用です".into());
-    }
+    check_contract_flags(a, &ctl)?;
     // Pure / GRU 契約は 0.30 m のしゃがみ姿勢で学習されている
     // （doc/mit_pure.md、doc/gru_deploy.md）。
     let body_height = a.cfg.body_height.unwrap_or(if ctl.is_crouch_contract() {

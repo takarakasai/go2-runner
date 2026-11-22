@@ -583,6 +583,45 @@ pub(crate) enum Ctl {
     Blind(BlindController),
 }
 
+/// 契約と噛み合わない旗を落とす。**実機（`policy::run`）と sim（`policy_sim::run`）の
+/// 両方から呼ぶ**。
+///
+/// # なぜ 1 箇所にまとめたか（§119 E.17、2026-11-22）
+///
+/// `--odom-calibrated` と `--estimator` の門は**2 つのファイルに複製**されていた。
+/// そこに 3 つめ（`--estimator-bias`）を足したら**実機側だけに入り**、sim で
+/// 当てても鳴らなかった —— 「検査は成立するが、置いた場所では故障が起きない」
+/// （§119 E.7 と同じ型）。複製があると門は必ず片方に落ちるので、呼ぶ側を 2 つに、
+/// 中身を 1 つにした。
+///
+/// # `--estimator-bias` が 3 つめになった理由
+///
+/// `set_estimator_vx_bias` は [`Ctl::Gru`] の枝でしか呼ばれない。だから
+/// 盲目 48 契約（配備の P）・Pure・Natural に渡すと**警告も出さずに効かない**。
+/// 隣の 2 つは落とすのにこれだけ落ちていなかった（§119 E.15 の `--sim-fault` と
+/// 同じ規律 —— **黙って無視される旗は、効かせたつもりで素の走行を見せる**）。
+/// 盲目契約の胴体速度は**脚オドメトリ**なので、較正の口は `--odom-calibrated` と
+/// 方位サーボ（`--heading-hold`）側。
+pub(crate) fn check_contract_flags(a: &Args, ctl: &Ctl) -> Result<(), String> {
+    if a.odom_calibrated && !ctl.wants_velocity() {
+        return Err("--odom-calibrated は脚オドメトリを入力に使う契約専用です\
+             （76 入力 Pure、または --gru-host-velocity の GRU）"
+            .into());
+    }
+    if a.estimator.is_some() && !matches!(ctl, Ctl::Gru(_)) {
+        return Err("--estimator は GRU 契約（2 入力グラフ）専用です".into());
+    }
+    if a.estimator_vx_bias != 0.0 && !matches!(ctl, Ctl::Gru(_)) {
+        return Err(format!(
+            "--estimator-bias は GRU 契約（2 入力グラフ）専用です —— 契約「{}」では\
+             **黙って無視される**ので落とします。盲目 48 契約の胴体速度は脚\
+             オドメトリなので、較正は --odom-calibrated と --heading-hold 側",
+            ctl.name()
+        ));
+    }
+    Ok(())
+}
+
 /// 走行中に方策を入れ替える。**同じ契約（盲目）どうしのみ。**
 ///
 /// 出ていく方の `last_action` と保持関節目標を引き継ぐ。引き継がないと
@@ -1181,14 +1220,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         None => None,
     };
-    if a.odom_calibrated && !ctl.wants_velocity() {
-        return Err("--odom-calibrated は脚オドメトリを入力に使う契約専用です\
-             （76 入力 Pure、または --gru-host-velocity の GRU）"
-            .into());
-    }
-    if a.estimator.is_some() && !matches!(ctl, Ctl::Gru(_)) {
-        return Err("--estimator は GRU 契約（2 入力グラフ）専用です".into());
-    }
+    check_contract_flags(&a, &ctl)?;
     eprintln!(
         "policy: {} を読み込みました — 契約: {}（Natural 時 stride {:.2}/{:.2}, height {:.2} m）",
         a.model,
@@ -2207,6 +2239,58 @@ mod stance_tests {
             parse_ok(&["--model", "p.onnx", "--estimator-bias", "0.069"]).estimator_vx_bias,
             0.069
         );
+    }
+
+    /// `--estimator-bias` は**GRU 以外では黙って無視されていた**（§119 E.17）。
+    ///
+    /// 門は [`check_contract_flags`] にあり、**実機と sim の両方から呼ばれる**。
+    /// 当てるのは (1) 3 つの旗すべてがこの関数の中にあること、(2) 呼ぶ側が
+    /// 2 つあること —— **複製に 3 つめを足して片方に落とした**のが元の瑕疵
+    /// なので、落ちていないことを機械で当てる（§119 E.7 の「置いた場所では
+    /// 故障が起きない」）。
+    #[test]
+    fn contract_flag_guards_live_in_one_place_and_are_called_from_both() {
+        let own = include_str!("policy.rs");
+        let sim = include_str!("policy_sim.rs");
+        let i = own
+            .find("pub(crate) fn check_contract_flags")
+            .expect("check_contract_flags が無い");
+        let body = &own[i..i + 1400];
+        for flag in [
+            "a.odom_calibrated",
+            "a.estimator.is_some()",
+            "a.estimator_vx_bias != 0.0",
+        ] {
+            assert!(body.contains(flag), "{flag} の門が 1 箇所に入っていない");
+        }
+        assert!(
+            body.contains("黙って無視される"),
+            "門の文言が「黙って無視される」を名指ししていない"
+        );
+        // **呼ぶ側は 2 つ**。片方しか呼んでいなければ複製に戻っている。
+        //
+        // **試験そのものを数に入れない** —— この試験は `policy.rs` の中にあって
+        // 呼び出しの文字列を literal で持つので、ファイル全体を数えると
+        // **自分を数えて必ず通る**（§119 E.5 の「偶然通る検査」の型）。
+        // そこで試験 mod の手前までに切ってから数える。
+        let code = &own[..own.find("mod dither_tests").expect("試験 mod の境界が無い")];
+        assert_eq!(
+            code.matches("check_contract_flags(&a, &ctl)?").count(),
+            1,
+            "実機の経路が門を呼んでいない"
+        );
+        assert_eq!(
+            sim.matches("check_contract_flags(a, &ctl)?").count(),
+            1,
+            "sim の経路が門を呼んでいない"
+        );
+        // 複製が残っていないこと（sim 側に生の条件が残れば次の旗で分かれる）
+        for flag in ["a.odom_calibrated &&", "a.estimator.is_some() &&"] {
+            assert!(
+                !sim.contains(flag),
+                "sim 側に門の複製が残っている: {flag}"
+            );
+        }
     }
 
     /// Heights outside the measured range are clamped, never extrapolated:
