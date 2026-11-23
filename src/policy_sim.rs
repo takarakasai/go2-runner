@@ -343,15 +343,25 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
     if let Some(st) = a.stairs.as_ref() {
         if st.yaw_deg != 0.0 {
             let m = st.diagonal_margin_m(0.15);
+            // **余裕は測りたい地物の長さではなく走行の長さで取る**（§119 E.30）。
+            // 階段の上だけ見ていたので 3 水準すべて +4.1 m 以上で「正」と出て、
+            // **±30° の 16 本のうち 14 本が天端の横の端で中止した**
+            // （階段の系で |yl| 5.90〜6.07 対 半幅 6.00、正常終了の最大 5.70）。
+            let travel = a.cmd0[0].abs() * a.duration.unwrap_or(0.0);
+            let mr = st.run_margin_m(travel, 0.15);
             eprintln!(
                 "policy-sim: 階段 向き {:.1}°（幅 {:.1} m・天端の幅 {:.1} m）\
-                 / **斜めの余裕 {:+.3} m**{}\r",
+                 / 階段の上の余裕 {:+.3} m / **走行 {:.1} m での余裕 {:+.3} m**{}\r",
                 st.yaw_deg,
                 st.width_m,
                 st.top_width_m,
                 m,
+                travel,
+                mr,
                 if m < 0.0 {
-                    " —— **負です。登り切る前に横から出るので、治具が幅を測ります**"
+                    " —— **階段の余裕が負です。登り切る前に横から出るので、治具が幅を測ります**"
+                } else if travel > 0.0 && mr < 0.0 {
+                    " —— **走行の余裕が負です。登り切った後に天端の横の端に届くので、治具が幅を測ります**"
                 } else {
                     ""
                 }

@@ -275,9 +275,39 @@ impl StairsSpec {
     /// `奥行き × tan(向き)` ずれるので、`幅 ÷ 2` からそれと胴体の半幅を引く。
     /// **負なら治具が能力ではなく幅を測る**（§119 E.27 / E.28 の型 13）。
     /// 走らせる前に当てるための関数で、物理には使わない。
+    ///
+    /// # **これだけでは足りない**（§119 E.30 で実測した）
+    ///
+    /// 射程は**階段の上だけ**。走行は登り切った後も続くので、
+    /// **天端を歩く間も横へずれ続ける** —— §119 E.30 では幅 12.0 m・
+    /// 向き ±30° の 16 本のうち 14 本が `--tilt-abort` で中止し、
+    /// **その 14 本すべてが階段の系で `\|yl\|` 5.90〜6.07 m**
+    /// （天端の半幅 6.00 m）= **天端の横の端**だった（正常終了 41 本の
+    /// 最大は 5.70 m で重なりが無い）。この関数は同じ面で
+    /// **+4.1 m 以上**を返していた = **検査が通って治具が噛んだ**。
+    ///
+    /// **走行全体は [`run_margin_m`] で当てる。**
     pub fn diagonal_margin_m(&self, body_half_width_m: f64) -> f64 {
         let depth = self.run_m * self.steps as f64;
         self.width_m * 0.5 - depth * self.yaw_deg.to_radians().tan().abs() - body_half_width_m
+    }
+
+    /// 斜めに入ったとき、**走行の終わりまで**横の端に届かないかの余裕 [m]。
+    ///
+    /// 機体は世界系 +x に歩くので、階段の系の横位置は
+    /// `\|yl\| ≈ 進んだ距離 × \|sin(向き)\|`。登り切った後は**天端**を
+    /// 歩くので、引く相手は**天端の半幅**。
+    ///
+    /// **これが本来の射程**（[`diagonal_margin_m`] は階段の上だけ）。
+    /// §119 E.30 の面（幅・天端 12.0 m、`vx 0.6` × `duration 30` = 18 m）では
+    /// 10° +2.72 / **20° −0.31** / **30° −3.15** m —— **±20° で既に負**で、
+    /// 実測の中止は 30° で起きた（18 m まで歩かず 13 m 前後で端に届いた）。
+    ///
+    /// **治具の余裕は、測りたい地物の長さではなく走行の長さで取る。**
+    pub fn run_margin_m(&self, travel_m: f64, body_half_width_m: f64) -> f64 {
+        self.top_width_m * 0.5
+            - travel_m * self.yaw_deg.to_radians().sin().abs()
+            - body_half_width_m
     }
 }
 
@@ -469,6 +499,31 @@ mod tests {
         // 向き 0 では幅の半分から胴体を引くだけ
         let flat = StairsSpec::parse("0.20,10,0.30,3.0,1.25").unwrap();
         assert!((flat.diagonal_margin_m(0.15) - 1.35).abs() < 1e-9);
+    }
+
+    /// **走行全体の余裕**（§119 E.30 で実測した射程の取り違え）。
+    /// `diagonal_margin_m` が正を返す面で `run_margin_m` が負になることを
+    /// **同じ面で**押さえる —— これが「検査が通って治具が噛んだ」の形。
+    #[test]
+    fn the_run_margin_catches_what_the_climb_margin_misses() {
+        // §119 E.30 の面: 幅 12.0 m・天端 12.0 m・`vx 0.6` × `duration 30` = 18 m
+        let travel = 18.0;
+        for (yaw, want_run) in [(10.0, 2.724), (20.0, -0.306), (30.0, -3.150)] {
+            let s = StairsSpec::parse(&format!("0.20,10,0.30,12.0,1.30,0.8,28.0,12.0,{yaw}"))
+                .unwrap();
+            // 階段の上の余裕は 3 水準すべて**正**（これが見落としの正体）
+            assert!(s.diagonal_margin_m(0.15) > 4.0,
+                    "向き {yaw}: 階段の余裕 {}", s.diagonal_margin_m(0.15));
+            let got = s.run_margin_m(travel, 0.15);
+            assert!((got - want_run).abs() < 0.01, "向き {yaw}: 走行の余裕 {got}");
+        }
+        // 向き 0 では走行の長さに依らない
+        let flat = StairsSpec::parse("0.20,10,0.30,12.0,1.30,0.8,28.0,12.0,0").unwrap();
+        assert!((flat.run_margin_m(100.0, 0.15) - 5.85).abs() < 1e-9);
+        // 天端が狭いと走行の余裕はさらに縮む（引く相手は天端の半幅）
+        let narrow_top = StairsSpec::parse("0.20,10,0.30,12.0,1.30,0.8,28.0,3.0,10").unwrap();
+        assert!(narrow_top.run_margin_m(18.0, 0.15) < 0.0,
+                "{}", narrow_top.run_margin_m(18.0, 0.15));
     }
 
     /// 向きの指定は ±90° 未満（90° で段の面が進行方向と平行になる）。
