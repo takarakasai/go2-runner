@@ -52,7 +52,12 @@
 //!
 //! 診断は `GO2_TRACE_ODOM=1` で出る（FK 照合と恒等式の突き合わせ）。
 
-/// `--stairs` の指定。`蹴上げ,段数,踏面,幅,開始x,摩擦,天端の踏み場` の順、後ろは省略可。
+/// `--stairs` の指定。
+/// `蹴上げ,段数,踏面,幅,開始x,摩擦,天端の踏み場,天端の幅,向き` の順、後ろは省略可。
+///
+/// **8 番目と 9 番目は §119 E.28 への対処**（2026-11-23）。7 要素までの指定では
+/// **MJCF が 1 byte も変わらない**（`yaw_deg = 0` のときは回転属性を書かず、
+/// `top_width_m` は省略すると `width_m` に等しくなる）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct StairsSpec {
     /// 1 段の高さ [m]。
@@ -73,6 +78,30 @@ pub struct StairsSpec {
     /// 「登れたか」と「天端で踏み外したか」が混ざって判定できない
     /// （go2_rl 側も同じ理由で `make_go2_stairs.py --top-platform` を持つ）。
     pub top_platform_m: f64,
+    /// 天端の踏み場の**幅** [m]（横方向）。省略すると段と同じ `width_m`。
+    ///
+    /// **なぜ段と別に要るか（§119 E.28、型 13 の 3 つめの軸）**: 段と天端に
+    /// 同じ `hy` を使っていたので、**天端 28 m も幅 3.0 m の高い通路**だった。
+    /// `--duration 30` では 14 m 歩くので、「横の端に届いた」は
+    /// **「階段から外れた」ではなく「3 m 幅の通路を 14 m 歩いて横に溜まったか」**
+    /// を測っていた（端に届いた 6 本のうち階段の上は 1 本だけで、3 本は 30 s の
+    /// **最後の 1 秒**に鳴った）。天端だけ広くすれば、横の端の事象は
+    /// **階段の上のものだけ**になる。**段の幅は変えないので段数は不変**。
+    pub top_width_m: f64,
+    /// 階段全体の向き [deg]。**1 段目の立ち上がりの中心 `(start_x_m, 0)` を
+    /// 軸に z 回転**する。0 なら回転属性を書かない（= 既存の MJCF と同一）。
+    ///
+    /// **なぜ要るか（§119 E.27）**: 一定の旋回指令を受けた機体は
+    /// **半径 `r = v ÷ ω` の円**を描き、円が 1 段目に届かないので 0 段になる
+    /// —— **治具が円の半径を測っていて、旋回の能力を測れない**。
+    /// 機体ではなく**階段を回す**と、機体は世界系 +x に真っ直ぐ歩いたまま
+    /// **斜めから階段に入る**。機体の系が世界系のままなので
+    /// `変位 (x,y)` も方位サーボの基準もそのまま読める。
+    ///
+    /// **幾何の余裕を先に確かめること**: 斜めに入ると段を横切るので、
+    /// 奥行き `踏面 × 段数` を登る間に横へ `奥行き × tan(向き)` ずれる。
+    /// `幅 ÷ 2` がそれを下回ると**登り切る前に横から出る** = 型 13 の再発。
+    pub yaw_deg: f64,
 }
 
 impl Default for StairsSpec {
@@ -85,6 +114,8 @@ impl Default for StairsSpec {
             start_x_m: 1.2,
             friction: 0.8,
             top_platform_m: 2.0,
+            top_width_m: 3.0,
+            yaw_deg: 0.0,
         }
     }
 }
@@ -113,10 +144,20 @@ impl StairsSpec {
         if let Some(t) = f.get(4) { out.start_x_m = num(t, "開始x")?; }
         if let Some(t) = f.get(5) { out.friction = num(t, "摩擦")?; }
         if let Some(t) = f.get(6) { out.top_platform_m = num(t, "天端の踏み場")?; }
+        // **天端の幅は省略すると段と同じ**。7 要素までの既存の指定で
+        // MJCF が変わらないための要（`Default` の 3.0 に落ちると、
+        // 幅 12.0 m の指定で天端だけ 3.0 m になってしまう）。
+        out.top_width_m = out.width_m;
+        if let Some(t) = f.get(7) { out.top_width_m = num(t, "天端の幅")?; }
+        if let Some(t) = f.get(8) { out.yaw_deg = num(t, "向き")?; }
         if out.rise_m <= 0.0 { return Err("--stairs の蹴上げは正の値".into()); }
         if out.steps == 0 { return Err("--stairs の段数は 1 以上".into()); }
         if out.run_m <= 0.0 { return Err("--stairs の踏面は正の値".into()); }
         if out.width_m <= 0.0 { return Err("--stairs の幅は正の値".into()); }
+        if out.top_width_m <= 0.0 { return Err("--stairs の天端の幅は正の値".into()); }
+        // 90° で段の面が進行方向と平行になり、助走路から 1 段目に届かない
+        // （§119 E.27 の「治具が別のものを測る」の再発）。
+        if out.yaw_deg.abs() >= 90.0 { return Err("--stairs の向きは ±90 度未満".into()); }
         Ok(self_checked(out))
     }
 
@@ -128,6 +169,24 @@ impl StairsSpec {
     /// 上面 z = n·rise、下面 z = 0 → 中心 z = n·rise/2、半長 z = n·rise/2。
     pub fn to_mjcf(&self) -> String {
         let hy = self.width_m * 0.5;
+        // 向き 0 のときは回転属性を書かない —— 既存の 7 要素の指定で
+        // MJCF が 1 byte も変わらないことが、E.24 / E.27c / E.28 の数と
+        // 並べられる条件（§119 E.28.5）。
+        let (c, sn) = (self.yaw_deg.to_radians().cos(), self.yaw_deg.to_radians().sin());
+        let quat = if self.yaw_deg == 0.0 {
+            String::new()
+        } else {
+            let h = 0.5 * self.yaw_deg.to_radians();
+            format!(" quat=\"{:.9} 0 0 {:.9}\"", h.cos(), h.sin())
+        };
+        // 1 段目の立ち上がりの中心を軸に回す。
+        let place = |cx: f64| -> (f64, f64) {
+            if self.yaw_deg == 0.0 {
+                return (cx, 0.0);
+            }
+            let d = cx - self.start_x_m;
+            (self.start_x_m + c * d, sn * d)
+        };
         let mut s = String::from("\n    <!-- go2-runner --stairs -->\n");
         for n in 1..=self.steps {
             let top = n as f64 * self.rise_m;
@@ -142,12 +201,14 @@ impl StairsSpec {
             // `make_go2_stairs.py` が出す階段（`friction="0.8 0.02 0.01"
             // condim="6" priority="1"`）と接触が一致せず、同じ方策・同じ
             // 寸法でも結果が食い違う。**比較できることが目的**なので合わせる。
+            let (px, py) = place(cx);
             s.push_str(&format!(
-                "    <geom name=\"stair_{n}\" type=\"box\" pos=\"{cx:.4} 0 {:.4}\" \
-                 size=\"{hx:.4} {hy:.4} {:.4}\" rgba=\"0.45 0.45 0.5 1\" \
+                "    <geom name=\"stair_{n}\" type=\"box\" pos=\"{px:.4} {py_s} {:.4}\" \
+                 size=\"{hx:.4} {hy:.4} {:.4}\"{quat} rgba=\"0.45 0.45 0.5 1\" \
                  friction=\"{mu:.3} 0.02 0.01\" condim=\"6\" priority=\"1\"/>\n",
                 top * 0.5,
                 top * 0.5,
+                py_s = fmt_y(py),
                 mu = self.friction
             ));
         }
@@ -155,13 +216,16 @@ impl StairsSpec {
             let top = self.steps as f64 * self.rise_m;
             let x0 = self.start_x_m + self.steps as f64 * self.run_m;
             let hx = self.top_platform_m * 0.5;
+            // **天端だけ別の幅**（§119 E.28）。段の `hy` は使わない。
+            let hy_top = self.top_width_m * 0.5;
+            let (px, py) = place(x0 + hx);
             s.push_str(&format!(
-                "    <geom name=\"stair_top\" type=\"box\" pos=\"{:.4} 0 {:.4}\" \
-                 size=\"{hx:.4} {hy:.4} {:.4}\" rgba=\"0.45 0.45 0.5 1\" \
+                "    <geom name=\"stair_top\" type=\"box\" pos=\"{px:.4} {py_s} {:.4}\" \
+                 size=\"{hx:.4} {hy_top:.4} {:.4}\"{quat} rgba=\"0.45 0.45 0.5 1\" \
                  friction=\"{mu:.3} 0.02 0.01\" condim=\"6\" priority=\"1\"/>\n",
-                x0 + hx,
                 top * 0.5,
                 top * 0.5,
+                py_s = fmt_y(py),
                 mu = self.friction
             ));
         }
@@ -176,21 +240,54 @@ impl StairsSpec {
     /// 「sim2sim の 423/432 がランタイムでも出るか」を比べられない。
     /// 箱は軸平行なので、面は閉じた形で書ける（MuJoCo に問い合わせない）。
     pub fn height_at(&self, x: f64, y: f64) -> f64 {
-        if y.abs() > self.width_m * 0.5 {
-            return 0.0;
-        }
+        // **世界系 → 階段の系**（`to_mjcf` の `place` の逆）。向き 0 では恒等。
+        let (x, y) = if self.yaw_deg == 0.0 {
+            (x, y)
+        } else {
+            let (c, sn) = (self.yaw_deg.to_radians().cos(), self.yaw_deg.to_radians().sin());
+            let (dx, dy) = (x - self.start_x_m, y);
+            (self.start_x_m + c * dx + sn * dy, -sn * dx + c * dy)
+        };
         let last_edge = self.start_x_m + self.steps as f64 * self.run_m;
+        // **天端は段と別の幅**（§119 E.28）。幅の判定を段と天端で分ける。
         if self.top_platform_m > 0.0
             && x >= last_edge
             && x <= last_edge + self.top_platform_m
         {
+            if y.abs() > self.top_width_m * 0.5 {
+                return 0.0;
+            }
             return self.steps as f64 * self.rise_m;
+        }
+        if y.abs() > self.width_m * 0.5 {
+            return 0.0;
         }
         if x < self.start_x_m || x >= last_edge {
             return 0.0;
         }
         let n = ((x - self.start_x_m) / self.run_m).floor() as usize + 1;
         n.min(self.steps) as f64 * self.rise_m
+    }
+
+    /// 斜めに入ったとき、**登り切る前に横から出ないか**の余裕 [m]。
+    ///
+    /// 奥行き `踏面 × 段数` を登る間に階段の系で横へ
+    /// `奥行き × tan(向き)` ずれるので、`幅 ÷ 2` からそれと胴体の半幅を引く。
+    /// **負なら治具が能力ではなく幅を測る**（§119 E.27 / E.28 の型 13）。
+    /// 走らせる前に当てるための関数で、物理には使わない。
+    pub fn diagonal_margin_m(&self, body_half_width_m: f64) -> f64 {
+        let depth = self.run_m * self.steps as f64;
+        self.width_m * 0.5 - depth * self.yaw_deg.to_radians().tan().abs() - body_half_width_m
+    }
+}
+
+/// `pos` の y 成分。**向き 0 では `0` と書く**（従来と 1 byte も変えないため。
+/// `{:.4}` では `0.0000` になって文字列が変わる）。
+fn fmt_y(y: f64) -> String {
+    if y == 0.0 {
+        "0".into()
+    } else {
+        format!("{y:.4}")
     }
 }
 
@@ -206,7 +303,8 @@ mod tests {
     #[test]
     fn top_platform_sits_level_with_the_last_step() {
         let s = StairsSpec { rise_m: 0.2, steps: 2, run_m: 0.3, width_m: 1.0,
-                             start_x_m: 0.0, friction: 0.8, top_platform_m: 1.0 };
+                             start_x_m: 0.0, friction: 0.8, top_platform_m: 1.0,
+                             top_width_m: 1.0, yaw_deg: 0.0 };
         let x = s.to_mjcf();
         // 最上段の上面 0.4 -> 中心 z 0.2、半長 z 0.2。x は 0.6 から 1.0 m ぶん。
         assert!(x.contains("stair_top"), "{x}");
@@ -238,7 +336,8 @@ mod tests {
     /// ここを間違えると段が浮き、踏み外した足が下へ潜る。
     #[test]
     fn boxes_reach_the_ground_and_top_out_at_n_rise() {
-        let s = StairsSpec { friction: 0.8, top_platform_m: 0.0, rise_m: 0.2, steps: 3, run_m: 0.3, width_m: 3.0, start_x_m: 1.0 };
+        let s = StairsSpec { friction: 0.8, top_platform_m: 0.0, rise_m: 0.2, steps: 3, run_m: 0.3, width_m: 3.0, start_x_m: 1.0,
+                             top_width_m: 3.0, yaw_deg: 0.0 };
         let x = s.to_mjcf();
         // 3 段目: 上面 0.6 → 中心 z 0.3、半長 z 0.3
         assert!(x.contains("stair_3"), "{x}");
@@ -253,7 +352,8 @@ mod tests {
     #[test]
     fn height_at_matches_the_staircase_surface() {
         let s = StairsSpec { rise_m: 0.2, steps: 10, run_m: 0.3, width_m: 3.0,
-                             start_x_m: 1.2, friction: 0.8, top_platform_m: 1.0 };
+                             start_x_m: 1.2, friction: 0.8, top_platform_m: 1.0,
+                             top_width_m: 3.0, yaw_deg: 0.0 };
         assert_eq!(s.height_at(0.0, 0.0), 0.0);       // 助走路
         assert_eq!(s.height_at(1.19, 0.0), 0.0);      // 1 段目の直前
         assert!((s.height_at(1.21, 0.0) - 0.2).abs() < 1e-12);   // 1 段目
@@ -269,7 +369,8 @@ mod tests {
     #[test]
     fn height_at_without_a_top_platform_drops_off() {
         let s = StairsSpec { rise_m: 0.2, steps: 2, run_m: 0.3, width_m: 1.0,
-                             start_x_m: 0.0, friction: 0.8, top_platform_m: 0.0 };
+                             start_x_m: 0.0, friction: 0.8, top_platform_m: 0.0,
+                             top_width_m: 1.0, yaw_deg: 0.0 };
         assert!((s.height_at(0.5, 0.0) - 0.4).abs() < 1e-12);
         assert_eq!(s.height_at(0.61, 0.0), 0.0);
     }
@@ -277,9 +378,106 @@ mod tests {
     /// 段は x 方向に踏面ぶんずつ前へ出る。
     #[test]
     fn steps_advance_by_one_run_each() {
-        let s = StairsSpec { friction: 0.8, top_platform_m: 0.0, rise_m: 0.2, steps: 2, run_m: 0.3, width_m: 1.0, start_x_m: 0.0 };
+        let s = StairsSpec { friction: 0.8, top_platform_m: 0.0, rise_m: 0.2, steps: 2, run_m: 0.3, width_m: 1.0, start_x_m: 0.0,
+                             top_width_m: 1.0, yaw_deg: 0.0 };
         let x = s.to_mjcf();
         assert!(x.contains("pos=\"0.1500 0 0.1000\""), "{x}");
         assert!(x.contains("pos=\"0.4500 0 0.2000\""), "{x}");
     }
+    /// **7 要素までの指定で MJCF が 1 byte も変わらない。**
+    /// これが E.24 / E.27c / E.28 の数と並べられる条件（§119 E.28.5）。
+    /// 幅 12.0 m を指定したとき、**天端も 12.0 m になる**（`Default` の 3.0 に
+    /// 落ちない）—— ここを間違えると「天端だけ細い」治具が黙って出る。
+    #[test]
+    fn seven_fields_keep_the_old_mjcf_byte_for_byte() {
+        // E.28 の走行器が渡している文字列そのもの。
+        let s = StairsSpec::parse("0.20,10,0.30,3.0,1.25,0.8,28.0").unwrap();
+        assert_eq!(s.top_width_m, 3.0);
+        assert_eq!(s.yaw_deg, 0.0);
+        let x = s.to_mjcf();
+        assert!(!x.contains("quat"), "向き 0 で回転属性が出た: {x}");
+        // y は `0`（`0.0000` ではない）
+        assert!(x.contains("pos=\"1.4000 0 0.1000\""), "{x}");
+        assert!(x.contains("size=\"0.1500 1.5000 0.1000\""), "{x}");
+        // 天端: 1.25 + 3.0 = 4.25 から 28 m → 中心 18.25、半長 14.0、hy 1.5
+        assert!(x.contains("pos=\"18.2500 0 1.0000\" size=\"14.0000 1.5000 1.0000\""), "{x}");
+
+        // E.27c の幅 12.0 m の指定（7 要素）でも天端は段と同じ 12.0 m
+        let w = StairsSpec::parse("0.20,10,0.30,12.0,1.20,0.8,28.0").unwrap();
+        assert_eq!(w.top_width_m, 12.0);
+        assert!(w.to_mjcf().contains("size=\"14.0000 6.0000 1.0000\""), "{}", w.to_mjcf());
+    }
+
+    /// **天端だけ広くする**（§119 E.28、型 13 の 3 つめの軸）。
+    /// 段の `hy` は動かない = **段数は不変**。
+    #[test]
+    fn the_top_platform_can_be_wider_than_the_steps() {
+        let s = StairsSpec::parse("0.20,10,0.30,3.0,1.25,0.8,28.0,12.0").unwrap();
+        let x = s.to_mjcf();
+        // 段は 1.5（変わらない）
+        assert!(x.contains("pos=\"1.4000 0 0.1000\""), "{x}");
+        assert!(x.contains("size=\"0.1500 1.5000 0.1000\""), "段の幅が動いた: {x}");
+        // 天端だけ 6.0
+        assert!(x.contains("size=\"14.0000 6.0000 1.0000\""), "{x}");
+        // 面の判定も分かれる: 階段の上の y 2.0 m は空、天端の y 2.0 m は天端
+        assert_eq!(s.height_at(2.0, 2.0), 0.0);
+        assert!((s.height_at(10.0, 2.0) - 2.0).abs() < 1e-12);
+        // 天端でも 6.0 m の外は空
+        assert_eq!(s.height_at(10.0, 6.1), 0.0);
+    }
+
+    /// **階段を回す**（§119 E.27 への対処）。1 段目の立ち上がりの中心は
+    /// 動かず、奥の段が横へ出る。`height_at` は同じ面を返す。
+    #[test]
+    fn yaw_rotates_the_whole_staircase_about_the_first_riser() {
+        let s = StairsSpec::parse("0.20,10,0.30,12.0,1.20,0.8,28.0,12.0,30").unwrap();
+        let x = s.to_mjcf();
+        assert!(x.contains("quat="), "{x}");
+        // 1 段目の中心は 1.20 から 0.15 奥 → 回すと (1.20+0.15cos30, 0.15sin30)
+        let (c, sn) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+        let want = format!("pos=\"{:.4} {:.4} 0.1000\"", 1.20 + 0.15 * c, 0.15 * sn);
+        assert!(x.contains(&want), "{want} が無い: {x}");
+
+        // 面: 1 段目の立ち上がりの直後（階段の系で x=1.25）は 0.2 m。
+        // 世界系へ回して問い合わせても同じ値が返る。
+        let (lx, ly) = (1.25f64, 0.0f64);
+        let (wx, wy) = (1.20 + c * (lx - 1.20) + 0.0, sn * (lx - 1.20) + c * ly);
+        assert!((s.height_at(wx, wy) - 0.2).abs() < 1e-12, "{} at ({wx},{wy})", s.height_at(wx, wy));
+        // 階段の系で助走路側は 0
+        let (wx, wy) = (1.20 - 0.1 * c, -0.1 * sn);
+        assert_eq!(s.height_at(wx, wy), 0.0);
+        // 回転の中心そのものは 1 段目（境界は x >= start_x 側）
+        assert!((s.height_at(1.20, 0.0) - 0.2).abs() < 1e-12);
+    }
+
+    /// **幾何の余裕**: 斜めに入ると段を横切るので、幅が足りないと
+    /// 登り切る前に横から出る（型 13 の再発）。走らせる前に当てる。
+    #[test]
+    fn diagonal_margin_says_when_the_fixture_measures_width_again() {
+        // 幅 3.0 m・奥行き 3.0 m・胴体の半幅 0.15 m
+        let narrow = StairsSpec::parse("0.20,10,0.30,3.0,1.25,0.8,28.0,12.0,20").unwrap();
+        // 1.5 - 3.0*tan20 - 0.15 = 1.5 - 1.092 - 0.15 = +0.258
+        assert!((narrow.diagonal_margin_m(0.15) - 0.258).abs() < 0.01,
+                "{}", narrow.diagonal_margin_m(0.15));
+        // 30° では負 = 幅を測ってしまう
+        let narrow30 = StairsSpec::parse("0.20,10,0.30,3.0,1.25,0.8,28.0,12.0,30").unwrap();
+        assert!(narrow30.diagonal_margin_m(0.15) < 0.0,
+                "{}", narrow30.diagonal_margin_m(0.15));
+        // 幅 12.0 m なら 30° でも余裕がある
+        let wide = StairsSpec::parse("0.20,10,0.30,12.0,1.25,0.8,28.0,12.0,30").unwrap();
+        assert!(wide.diagonal_margin_m(0.15) > 3.0, "{}", wide.diagonal_margin_m(0.15));
+        // 向き 0 では幅の半分から胴体を引くだけ
+        let flat = StairsSpec::parse("0.20,10,0.30,3.0,1.25").unwrap();
+        assert!((flat.diagonal_margin_m(0.15) - 1.35).abs() < 1e-9);
+    }
+
+    /// 向きの指定は ±90° 未満（90° で段の面が進行方向と平行になる）。
+    #[test]
+    fn parse_rejects_a_useless_yaw() {
+        assert!(StairsSpec::parse("0.20,10,0.30,3.0,1.25,0.8,28.0,3.0,90").is_err());
+        assert!(StairsSpec::parse("0.20,10,0.30,3.0,1.25,0.8,28.0,3.0,-90").is_err());
+        assert!(StairsSpec::parse("0.20,10,0.30,3.0,1.25,0.8,28.0,0.0").is_err());
+        assert!(StairsSpec::parse("0.20,10,0.30,3.0,1.25,0.8,28.0,3.0,89.9").is_ok());
+    }
+
 }

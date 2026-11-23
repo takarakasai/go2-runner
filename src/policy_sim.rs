@@ -335,6 +335,34 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
                 .into(),
         );
     }
+    // **斜めから入る治具は、走らせる前に幾何の余裕を言わせる**（§119 E.27 / E.28）。
+    // 旋回も横も「治具の幅を測っていた」ので同じ失敗を 2 度している。
+    // 試験の中だけに検査を置くと**走らせるときには働かない**（§119 D2.10 の
+    // 「門は壊れたものが作られる場所にも要る」の対）ので、ここで印字する。
+    // 0.15 m は Go2 の接地足の横の出（足幅 0.22 m の半分 + 足球 0.023 m 強）。
+    if let Some(st) = a.stairs.as_ref() {
+        if st.yaw_deg != 0.0 {
+            let m = st.diagonal_margin_m(0.15);
+            eprintln!(
+                "policy-sim: 階段 向き {:.1}°（幅 {:.1} m・天端の幅 {:.1} m）\
+                 / **斜めの余裕 {:+.3} m**{}\r",
+                st.yaw_deg,
+                st.width_m,
+                st.top_width_m,
+                m,
+                if m < 0.0 {
+                    " —— **負です。登り切る前に横から出るので、治具が幅を測ります**"
+                } else {
+                    ""
+                }
+            );
+        } else if st.top_width_m != st.width_m {
+            eprintln!(
+                "policy-sim: 階段 幅 {:.1} m・**天端の幅 {:.1} m**（別指定）\r",
+                st.width_m, st.top_width_m
+            );
+        }
+    }
     check_contract_flags(a, &ctl)?;
     // Pure / GRU 契約は 0.30 m のしゃがみ姿勢で学習されている
     // （doc/mit_pure.md、doc/gru_deploy.md）。
