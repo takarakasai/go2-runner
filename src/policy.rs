@@ -237,6 +237,23 @@ pub(crate) struct Args {
     /// 回せず、段差の方策（go2_rl の盲目 MIT）は Python ハーネスでしか
     /// 検証できない。クロスエンジン照合が平地止まりになる。
     pub stairs: Option<StairsSpec>,
+    /// --sim: フレームを PNG で書き出すディレクトリ（`--features render` で
+    /// ビルドした実行ファイルだけ）。
+    ///
+    /// **無い実行ファイルでは黙って飛ばさずに落ちる** —— §119 E.6 の
+    /// 「走らせたものが、作ったものではなかった」は**出力の行が消えるだけ**で
+    /// 終了コード 0 だった。feature で分かれる旗は、無い側で必ず鳴らす。
+    pub video_dir: Option<String>,
+    /// --video-dir のフレーム率。制御周期とは別物（時刻で刻む）。
+    pub video_fps: f64,
+    /// --video-dir の画の大きさ `幅x高さ`。
+    pub video_size: (u32, u32),
+    /// --video-dir のカメラ `方位[deg],仰角[deg],距離[m],注視点の高さ[m]`。
+    /// 方位 90 で真横、180 で真後ろ。
+    pub video_cam: (f64, f64, f64, f64),
+    /// --video-dir のカメラを胴体に追わせず `x,y` に固定する。
+    /// **地面が無地だと追従カメラでは進んで見えない。**
+    pub video_fixed: Option<[f64; 2]>,
     /// --sim: 関節の受動粘性（N·m·s/rad）を .misa の値から差し替える。
     /// go2.misa は MuJoCo Menagerie 由来の 2.0 で、数値安定性向けの
     /// 保守的な値。実機はこれよりずっと小さい（詳細は README）。
@@ -375,6 +392,11 @@ fn parse(args: &[String]) -> Result<Args, String> {
         impratio: None,
         cone: None,
         tilt_abort_deg: TILT_ABORT_DEG_DEFAULT,
+        video_dir: None,
+        video_fps: 30.0,
+        video_size: (1280, 720),
+        video_cam: (135.0, -20.0, 3.5, 0.35),
+        video_fixed: None,
         stale_warn_ms: STALE_WARN_MS_DEFAULT,
         stale_abort_ms: STALE_ABORT_MS_DEFAULT,
         no_contact_warn_ms: NO_CONTACT_WARN_MS_DEFAULT,
@@ -513,6 +535,72 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--stairs" => {
                 let v = it.next().ok_or("--stairs に値がありません")?;
                 out.stairs = Some(StairsSpec::parse(v)?);
+            }
+            "--video-dir" => {
+                out.video_dir = Some(it.next().ok_or("--video-dir に値がありません")?.clone())
+            }
+            "--video-fps" => {
+                let v: f64 = val(&mut it, "--video-fps")?;
+                if !(1.0..=120.0).contains(&v) {
+                    return Err("--video-fps は 1〜120".into());
+                }
+                out.video_fps = v;
+            }
+            "--video-size" => {
+                let v = it.next().ok_or("--video-size に値がありません")?;
+                let (w, h) = v
+                    .split_once(['x', 'X', ','])
+                    .ok_or("--video-size は 幅x高さ（例 1280x720）")?;
+                let w: u32 = w.trim().parse().map_err(|e| format!("--video-size 幅: {e}"))?;
+                let h: u32 = h.trim().parse().map_err(|e| format!("--video-size 高さ: {e}"))?;
+                // **MuJoCo のオフスクリーンバッファの既定は 640x480。**
+                // 超えると**描かれた領域だけが左上に寄り、残りは初期化
+                // されていないまま PNG になる** —— 枚数も大きさも正しいので
+                // **検査では捕まらない**（2026-11-28 に 1280x720 で踏んだ。
+                // 門は PNG を数えていて「10 枚・rc=0」で通した）。
+                // 大きくするには**モデル側**に
+                // `<visual><global offwidth="…" offheight="…"/></visual>`
+                // が要るが、articara のエクスポータはそれを出していない。
+                // **黙って壊れた絵を出すより、ここで落とす。**
+                if !(64..=640).contains(&w) || !(64..=480).contains(&h) {
+                    return Err(format!(
+                        "--video-size は 64x64 〜 640x480（受け取った {w}x{h}）。\n\
+                         640x480 は MuJoCo のオフスクリーンバッファの既定で、\n\
+                         超えると**描かれた領域だけが左上に寄り、残りは\n\
+                         初期化されていないまま PNG になる**（枚数も大きさも\n\
+                         正しいので検査では捕まらない）。大きくするには\n\
+                         モデル側の <visual><global offwidth offheight/> が要る。\n\
+                         見るときに大きくしたいなら ffmpeg の scale で伸ばす。"
+                    ));
+                }
+                out.video_size = (w, h);
+            }
+            "--video-cam" => {
+                let v = it.next().ok_or("--video-cam に値がありません")?;
+                let f: Vec<f64> = v
+                    .split(',')
+                    .map(|x| x.trim().parse::<f64>())
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| format!("--video-cam: {e}"))?;
+                if f.len() < 3 || f.len() > 4 {
+                    return Err("--video-cam は 方位,仰角,距離[,注視点の高さ]".into());
+                }
+                if f[2] <= 0.0 {
+                    return Err("--video-cam の距離は正".into());
+                }
+                out.video_cam = (f[0], f[1], f[2], *f.get(3).unwrap_or(&0.35));
+            }
+            "--video-fixed" => {
+                let v = it.next().ok_or("--video-fixed に値がありません")?;
+                let f: Vec<f64> = v
+                    .split(',')
+                    .map(|x| x.trim().parse::<f64>())
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| format!("--video-fixed: {e}"))?;
+                if f.len() != 2 {
+                    return Err("--video-fixed は 注視点の x,y".into());
+                }
+                out.video_fixed = Some([f[0], f[1]]);
             }
             "--vx-max" => out.vx_max = Some(val(&mut it, "--vx-max")?),
             "--joint-damping" => out.joint_damping = Some(val(&mut it, "--joint-damping")?),

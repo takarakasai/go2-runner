@@ -463,6 +463,39 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
         },
     };
     let mut plant = MujocoPlant::new(axes, &opts)?;
+
+    // **動画** —— `render` feature でビルドした実行ファイルだけが撮れる。
+    // **無い側で黙って飛ばさない**（§119 E.6: 「走らせたものが、作ったもの
+    // ではなかった」は出力の行が消えるだけで終了コード 0 だった。
+    // feature で分かれる旗は、無い側で必ず鳴らす）。
+    #[cfg(not(feature = "render"))]
+    if a.video_dir.is_some() {
+        return Err("--video-dir にはこの実行ファイルに render feature が要ります                     （cargo build --release --features sim,render                     --target-dir target/render）"
+            .into());
+    }
+    #[cfg(feature = "render")]
+    let mut video_next_at = 0.0f64;
+    #[cfg(feature = "render")]
+    if let Some(dir) = a.video_dir.as_deref() {
+        let (w, h) = a.video_size;
+        let (az, el, dist, lz) = a.video_cam;
+        plant.start_recording(&misa_plant_mujoco::RenderOptions {
+            outdir: dir.to_string(),
+            width: w,
+            height: h,
+            azimuth: az,
+            elevation: el,
+            distance: dist,
+            look_z: lz,
+            look_xy: a.video_fixed.unwrap_or([0.0, 0.0]),
+            fixed: a.video_fixed.is_some(),
+        })?;
+        eprintln!(
+            "policy-sim: 録画 {dir}（{w}x{h}・{:.0} fps・方位 {az:.0}° 仰角 {el:.0}°              距離 {dist:.1} m・カメラ {}）\r",
+            a.video_fps,
+            if a.video_fixed.is_some() { "固定" } else { "追従" }
+        );
+    }
     let mut obs = Observation::empty(12, 4);
     let mut cmd_out = Command::idle(12);
 
@@ -1124,6 +1157,13 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
             }
         }
         plant.exchange(&cmd_out, &mut obs)?;
+
+        // フレームは**時刻で刻む**（制御周期と動画のフレーム率は別物）。
+        #[cfg(feature = "render")]
+        if a.video_dir.is_some() && t >= video_next_at {
+            plant.capture()?;
+            video_next_at += 1.0 / a.video_fps.max(1.0);
+        }
 
         // 追従誤差と速度の集計（開始 2 s 以降）。
         if t >= 2.0 {

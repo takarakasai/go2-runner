@@ -3,6 +3,7 @@
 #
 #   ./scripts/build.sh sim [--gate <ONNX>]   評価・基準値・予行で走らせる版
 #   ./scripts/build.sh dds [--gate <ONNX>]   実機構成（--no-default-features）
+#   ./scripts/build.sh render [--gate <ONNX>]  動画を撮る版（--video-dir）
 #
 # # なぜこの script があるか
 #
@@ -46,8 +47,18 @@ dds)
   echo "build: dds を $OUT に建てます（cargo build --release --no-default-features）"
   ( cd "$R" && CARGO_TARGET_DIR="$OUT" cargo build --release --no-default-features ) || exit 1
   ;;
+render)
+  # 動画を撮る版（`--video-dir`）。**3 つめの target に建てる** ——
+  # 測定に使う `target/release/go2-run` を feature の違うビルドに
+  # 取り合わせない（§119 E.6 / E.17 / E.19 / E.20 で踏んだ型）。
+  # **測定の実行ファイルはこれではない。** 動画は測定の再生であって
+  # 測定そのものではないので、基準値はいつも sim の版で取る。
+  OUT="$R/target-render"
+  echo "build: render を $OUT に建てます（build_sim.sh に委譲、+render）"
+  ( cd "$R" && "$R/scripts/build_sim.sh" --features render --target-dir "$OUT" ) || exit 1
+  ;;
 *)
-  echo "使い方: $0 sim|dds [--gate <ONNX>]" >&2; exit 2 ;;
+  echo "使い方: $0 sim|dds|render [--gate <ONNX>]" >&2; exit 2 ;;
 esac
 
 BIN="$OUT/release/go2-run"

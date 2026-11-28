@@ -3,6 +3,7 @@
 #
 #   ./scripts/gate_build.sh dds <ONNX>   実機で走らせる前（手順 1〜9）
 #   ./scripts/gate_build.sh sim <ONNX>   sim で基準値を取る前
+#   ./scripts/gate_build.sh render <ONNX> 動画を撮る前（--video-dir が在るか）
 #
 # **なぜ「旗を知っているか」では足りないか**（2026-11-21、§119 E.10）:
 # 旗の検査（`--track-win-s` を知っているか）は**版の新しさ**しか測らない。
@@ -25,7 +26,8 @@ MISA="$R/models/unitree_go2/go2.misa"
 case "$MODE" in
   sim) DEF="$R/target/release/go2-run" ;;
   dds) DEF="$R/target-nodefault/release/go2-run" ;;
-  *) echo "門 7: mode は dds か sim" >&2; exit 2 ;;
+  render) DEF="$R/target-render/release/go2-run" ;;
+  *) echo "門 7: mode は dds か sim か render" >&2; exit 2 ;;
 esac
 BIN="${GO2_RUN_BIN:-$DEF}"
 [ -x "$BIN" ] || { echo "門 7: 実行ファイルがありません: $BIN
@@ -94,6 +96,51 @@ dds)
   done
   echo "  (3) 見張り: 古さ・接地・追従の 3 つを知っている"
   ;;
-*) echo "門 7: mode は dds か sim" >&2; exit 2 ;;
+render)
+  # (2) 録画の能力 —— **撮れることを、撮って当てる**。
+  # 旗を知っているかでは足りない: `--video-dir` は sim だけのビルドでも
+  # **解析はできる**（落ちるのは実行時）。だから 1 s 走らせて
+  # **PNG が出た枚数**を数える（§119 E.5: 検査は「成立するか」を測る）。
+  D="$(mktemp -d)"
+  OUT=$(timeout 180 "$BIN" policy --sim --no-keyboard --no-release \
+        --model "$MODEL" --misa "$MISA" --hold --duration 1 \
+        --video-dir "$D" --video-fps 10 --video-size 320x240 2>&1)
+  RC=$?
+  echo "$OUT" | grep -q "render feature が要ります" \
+    && fail "render の feature が無い（$R/scripts/build.sh render）"
+  [ "$RC" -eq 0 ] || fail "録画つきの sim が rc=$RC で落ちた:
+$(echo "$OUT" | grep -iE 'エラー|error|EGL' | head -3)"
+  N=$(ls "$D"/frame_*.png 2>/dev/null | wc -l)
+  D2X="$D"
+  [ "$N" -ge 5 ] || fail "1 s・10 fps で PNG が $N 枚（5 枚未満）= 描画が出ていない"
+  echo "  (2) 録画: 1 s・10 fps で PNG $N 枚、rc=0"
+  # (2b) **枚数は絵の中身を何も言っていない**（2026-11-28）。1280x720 を
+  # 頼んだとき、描かれたのは左上の 640x480 だけで残りは初期化されていない
+  # まま PNG になり、**この門は「10 枚・rc=0」で通した**。
+  # 大きさは `--video-size` が弾くようにしたので、ここでは**頼んだ大きさで
+  # 出ているか**だけを当てる。**絵に機体が写っているかは機械で当てない** ——
+  # 当てられない検査を「当てた」と書かない（§119 E.5）。
+  F1=$(ls "$D2X"/frame_*.png 2>/dev/null | head -1)
+  WH=$(ffprobe -v error -show_entries stream=width,height -of csv=p=0 "$F1" 2>/dev/null)
+  [ "$WH" = "320,240" ] || fail "頼んだ 320x240 で出ていない（実測 ${WH:-読めない}）"
+  echo "  (2b) 大きさ: 頼んだ 320x240 で出ている（**絵の中身は目で見ること**）"
+  # (3) **鳴るべきでない例**: 測定に使う sim の版は --video-dir を
+  # **黙って飛ばさずに落ちる**（§119 E.6 の「無いことは気づきにくい」）。
+  SIMBIN="$R/target/release/go2-run"
+  if [ -x "$SIMBIN" ] && [ "$SIMBIN" != "$BIN" ]; then
+    D2="$(mktemp -d)"
+    MSG=$("$SIMBIN" policy --sim --no-keyboard --no-release \
+          --model "$MODEL" --misa "$MISA" --hold --duration 1 \
+          --video-dir "$D2" 2>&1)
+    rm -rf "$D2"
+    echo "$MSG" | grep -q "render feature が要ります" \
+      || fail "sim の版が --video-dir を**黙って受け入れた**（無い側で鳴っていない）"
+    echo "  (3) 鳴るべきでない例: sim の版は --video-dir で落ちる"
+  else
+    echo "  (3) 鳴るべきでない例: sim の版が無いので飛ばした"
+  fi
+  rm -rf "$D"
+  ;;
+*) echo "門 7: mode は dds か sim か render" >&2; exit 2 ;;
 esac
 echo "門 7: **通った**"
